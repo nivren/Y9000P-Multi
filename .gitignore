@@ -1,0 +1,15 @@
+bin/
+obj/
+.vs/
+*.exe
+*.dll
+*.sys
+*.bin
+*.log
+*.pdb
+*.zip
+*.user
+*.csv
+Factory*.json
+fan_config_*.txt
+work/

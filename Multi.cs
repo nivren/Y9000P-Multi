@@ -1,0 +1,376 @@
+// GPL-3.0. Controller for the measured 82JD performance profile only.
+using LegionFanController.Hardware;
+// Y9000P 2021H (82JD) / H1CN58WW. Build with .NET Framework 4.8, x64, Windows Forms.
+// Core Temp layout https://www.alcpu.com/CoreTemp/developers.html
+// Only raises RPM entries temporarily. No threshold, startup or power limit changes.
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.MemoryMappedFiles;
+using System.Drawing;
+using System.Management;
+using System.Threading;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+
+// This profile is specific to 82JD H1CN58WW in firmware performance mode.
+sealed class Policy {
+    public int Floor;
+    public bool Full;
+    double below=-1, over=-1, severe=-1, previous=-1, previousT, lastDrop=-1;
+    public void Reset(){Full=false;Floor=0;previous=below=over=severe=lastDrop=-1;}
+    static double Held(ref double since,bool condition,double now){
+        if(!condition){since=-1;return 0;}
+        if(since<0)since=now;
+        return now-since;
+    }
+    public void Next(double t,double now){
+        if(previous==now)return;
+        if(previous<0 || now-previous>8){below=over=severe=-1;previousT=t;}
+        bool falling=previous>=0 && t<previousT;
+        previous=now;previousT=t;
+        double warm=Held(ref over,t>80,now);
+        double high=Held(ref severe,t>=88,now);
+        if(Full){
+            if(Held(ref below,t<=76,now)>=9) Reset();
+            return;
+        }
+        if(t>=95 || (!falling && (high>=14 || warm>=44))){
+            Full=true;Floor=0;below=-1;return;
+        }
+        int goal=t>=88 ? 42 : t>=85 ? 38 : t>80 ? 34 : t>=76 ? 30 : t>=71 ? 27 : t>=66 ? 24 : 0;
+        if(t>80 && warm>=4 && !falling)goal=Math.Max(goal,Math.Min(42,Floor+3));
+        if(goal>Floor && !falling){
+            // Filter one isolated peak unless it is near the emergency threshold.
+            if(t>=88 || t>80 && warm>=4) Floor=goal;
+            else Floor=Math.Min(goal,Math.Max(24,Floor+3));
+            below=-1; lastDrop=now;
+        }else{
+            double cool=Held(ref below,t<=77 && goal<Floor,now);
+            if(cool>=9 && now-lastDrop>=4){
+                Floor=Math.Max(goal,Floor-3);
+                if(Floor<24)Floor=0;
+                lastDrop=now;
+            }
+        }
+    }
+}
+sealed class FloorControl {
+    static readonly byte[] Left={17,19,21,23,26,29,35,38,45}, Right={18,18,21,24,26,29,35,38,45};
+    bool dirty,ready;
+    int limit;
+    public int Limit {get{return limit;}}
+    static byte[] Raised(byte[] orig,int level){
+        byte[] r=(byte[])orig.Clone();
+        for(int i=0;i<9;i++) r[i]=(byte)Math.Max((int)r[i],level);
+        return r;
+    }
+    static bool Matches(int addr,byte[] row){
+        for(int i=0;i<row.Length;i++)if(ECUtils.ReadECByte((ushort)(addr+i))!=row[i])return false;
+        return true;
+    }
+    static bool StockProfile(){
+        return ECUtils.ReadECByte(0xC535)==10 && Matches(0xC580,new byte[]{51,51,51,51,61,70,74,78,81,127}) &&
+               Matches(0xC5A0,new byte[]{68,68,68,68,68,71,74,77,79,127});
+    }
+    static bool At(int n){return Matches(0xC551,Raised(Left,n)) && Matches(0xC541,Raised(Right,n));}
+    public void Begin(Firmware fw){
+        if(!ready){
+            if(!ECUtils.Init())throw new Exception("PawnIO 未就绪");
+            ready=true;
+        }
+        if(fw.Mode!=3 || fw.Full || !Matches(0x2000,new byte[]{0x82,0x27}) || !StockProfile() || !At(0))
+            throw new Exception("需要原厂性能模式，未写入。请退出其他调速工具，并切回野兽模式。");
+        limit=0;dirty=false;
+    }
+    public void Set(Firmware fw,int value){
+        if(value==limit)return;
+        if(!ready || value<0 || value>42 || !StockProfile() || !At(limit) || fw.Mode!=3 || fw.Full)
+            throw new Exception("风扇曲线已变化，停止控制");
+        dirty=true;
+        ECWriter.WriteFanRpmPoints(Raised(Left,value),Raised(Right,value));
+        if(!At(value))throw new Exception("风扇档位回读失败");
+        limit=value;dirty=value>0;
+    }
+    public bool Valid(){return ready && StockProfile() && At(limit);}
+    public bool Release(Firmware fw){
+        if(dirty){
+            for(int i=0;i<3;i++){
+                try{
+                    if(fw.Mode!=3 || !StockProfile()){if(fw.Mode==3)return false;break;}
+                    if(!At(0)) ECWriter.WriteFanRpmPoints(Left,Right);
+                    if(At(0))break;
+                }catch{if(i==2)return false;}
+                Thread.Sleep(100);
+            }
+            if(fw.Mode==3 && !At(0))return false;
+        }
+        limit=0;dirty=false;
+        if(ready){ECUtils.Cleanup();ready=false;}
+        return true;
+    }
+}
+sealed class Sensor {
+    byte[] previous;
+    public double LastChange = -1;
+    public double Read(double now) {
+        byte[] raw=new byte[2692];
+        using(var file=MemoryMappedFile.OpenExisting("CoreTempMappingObjectEx", MemoryMappedFileRights.Read))
+        using(var view=file.CreateViewAccessor(0,raw.Length,MemoryMappedFileAccess.Read))
+            if(view.ReadArray<byte>(0,raw,0,raw.Length)!=raw.Length) throw new Exception("Core Temp 数据不完整");
+        if(BitConverter.ToInt32(raw,1536)!=8 || BitConverter.ToInt32(raw,1540)!=1 ||
+           BitConverter.ToInt32(raw,2688)<2 || raw[2684]!=0 || raw[2685]!=0)
+            throw new Exception("请使用 Core Temp 的 8 核实际温度（摄氏度），关闭距 TjMax 温差显示");
+        double hot=0;
+        for(int i=0;i<8;i++){
+            float c=BitConverter.ToSingle(raw,1544+4*i);
+            if(!(c>=1 && c<=115)) throw new Exception("核心温度数据异常");
+            hot=Math.Max(hot,c);
+        }
+        if(previous==null || !System.Linq.Enumerable.SequenceEqual(previous,raw)) LastChange=now;
+        previous=raw;
+        if(now-LastChange>16) throw new Exception("Core Temp 超过 16 秒没有刷新");
+        return hot;
+    }
+}
+sealed class Firmware : IDisposable {
+    ManagementObject fan, game;
+    static ManagementObject Find(string name){
+        using(var q=new ManagementObjectSearcher(@"root\WMI","SELECT * FROM "+name))
+        using(var result=q.Get()) foreach(ManagementObject obj in result) return obj;
+        throw new Exception("未找到联想接口 "+name);
+    }
+    public Firmware(){
+        using(var info=new ManagementObjectSearcher("SELECT Model FROM Win32_ComputerSystem"))
+        using(var rows=info.Get()){
+            bool ok=false;
+            foreach(ManagementObject row in rows) ok=(string)row["Model"]=="82JD";
+            if(!ok) throw new Exception("本工具仅适用于 82JD。");
+        }
+        string bios=Convert.ToString(Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS","BIOSVersion",""));
+        if(bios!="H1CN58WW") throw new Exception("仅支持本机 H1CN58WW。");
+        fan=Find("LENOVO_FAN_METHOD"); game=Find("LENOVO_GAMEZONE_DATA");
+    }
+    static object Call(ManagementObject target,string method,string read,string arg,object val){
+        using(var input=arg==null ? null : target.GetMethodParameters(method)) {
+            if(arg!=null) input[arg]=val;
+            using(var output=target.InvokeMethod(method,input,null)){
+                if(read==null) return null; // Verify all writes by reading back the actual state.
+                if(output==null || output[read]==null) throw new Exception(method+" 未返回状态");
+                return output[read];
+            }
+        }
+    }
+    public int Mode { get { return Convert.ToInt32(Call(game,"GetSmartFanMode","Data",null,null)); } }
+    public bool Full { get { return (bool)Call(fan,"Fan_Get_FullSpeed","Status",null,null); } }
+    public int Rpm(byte id){return Convert.ToInt32(Call(fan,"Fan_GetCurrentFanSpeed","CurrentFanSpeed","FanID",id));}
+    public void SetMode(int mode){
+        Call(game,"SetSmartFanMode",null,"Data",(uint)mode);
+        for(int i=0;i<10;i++){Thread.Sleep(160); if(Mode==mode) return;}
+        throw new Exception("固件未确认模式切换");
+    }
+    public void SetFull(bool on){
+        Call(fan,"Fan_Set_FullSpeed",null,"Status",on);
+        for(int i=0;i<8;i++){Thread.Sleep(120); if(Full==on) return;}
+        throw new Exception("固件未确认全速开关");
+    }
+    public void Dispose(){fan.Dispose();game.Dispose();}
+}
+sealed class FanTray : ApplicationContext {
+    readonly Firmware fw;
+    readonly FloorControl floors=new FloorControl();
+    readonly Policy policy=new Policy();
+    readonly Sensor sensor=new Sensor();
+    readonly Stopwatch clock=Stopwatch.StartNew();
+    readonly NotifyIcon icon=new NotifyIcon();
+    readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
+    readonly ToolStripMenuItem state=new ToolStripMenuItem("准备中"), rpm=new ToolStripMenuItem("检查风扇"), pause=new ToolStripMenuItem("暂停并恢复原模式");
+    bool paused, owned, closing;
+    int initial;
+    double last=-1, lastRpm=-10, lastTrace=-60, started;
+    int speed1, speed2;
+    string recent="", iconKey="";
+    Icon drawing;
+    static StreamWriter trace;
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
+    static void Log(string line){
+        try{ if(trace!=null && trace.BaseStream.Length<1048576)trace.WriteLine(DateTime.Now.ToString("HH:mm:ss.fff")+" "+line); }catch{}
+    }
+    static bool Plugged {get{return SystemInformation.PowerStatus.PowerLineStatus==PowerLineStatus.Online;}}
+    void PaintIcon(string title,Color bg){
+        string key=title+bg.Name;
+        if(iconKey==key) return;
+        using(var b=new Bitmap(32,32))
+        using(var g=Graphics.FromImage(b))
+        using(var font=new Font("Segoe UI",title.Length>2 ? 15 : 20,FontStyle.Bold,GraphicsUnit.Pixel))
+        using(var fmt=new StringFormat{Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center}){
+            g.Clear(bg);
+            g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            g.DrawString(title,font,Brushes.White,new RectangleF(-2,-1,36,33),fmt);
+            IntPtr handle=b.GetHicon();
+            try{
+                using(var temp=Icon.FromHandle(handle)){
+                    var old=drawing; drawing=(Icon)temp.Clone(); icon.Icon=drawing;
+                    if(old!=null) old.Dispose();
+                }
+            }finally{DestroyIcon(handle);}
+        }
+        iconKey=key;
+    }
+    void Notify(string msg){
+        Log(msg);
+        icon.ShowBalloonTip(4500,"拯救者多档散热",msg,ToolTipIcon.Info);
+    }
+    public FanTray(Firmware device){
+        fw=device;
+        var menu=new ContextMenuStrip();
+        menu.Items.Add(state);menu.Items.Add(rpm);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Core Temp 多档  ·  2400–4200 转/分").Enabled=false;
+        menu.Items.Add("持续过热或 ≥95°C 才强制全速").Enabled=false;
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(pause);
+        pause.Click+=delegate{
+            if(paused){paused=false; pause.Text="暂停并恢复原模式";last=-1;Tick();}
+            else StopPolicy("已暂停");
+        };
+        menu.Items.Add("恢复原模式并退出",null,delegate{ExitThread();});
+        icon.ContextMenuStrip=menu;
+        icon.DoubleClick+=delegate{Notify(state.Text+"\n"+rpm.Text+"\n右键可暂停或退出。");};
+        icon.Text="拯救者多档散热";
+        PaintIcon("°C",Color.SteelBlue);
+        icon.Visible=true;
+        timer.Interval=1000;
+        timer.Tick+=delegate{Tick();};timer.Start();
+        SystemEvents.SessionEnding+=OnEnd;
+        SystemEvents.PowerModeChanged+=OnPower;
+        Tick();
+        if(!paused) Notify("已启动。托盘数字显示最热核心温度，橙色表示全速。右键可暂停或退出。");
+    }
+    void OnEnd(object sender,SessionEndingEventArgs e){Restore();}
+    void OnPower(object sender,PowerModeChangedEventArgs e){
+        if(e.Mode==PowerModes.Suspend) {lock(policy){ Restore();last=-1; }}
+    }
+    void Boost(double now){
+        if(fw.Full || fw.Mode!=initial || !Plugged) throw new Exception("运行模式已变化，请确认后恢复");
+        owned=true;
+        if(initial!=255){fw.SetMode(255);Thread.Sleep(350);}
+        if(!Plugged || fw.Mode!=255)throw new Exception("未进入自定义模式");
+        fw.SetFull(true);
+        started=now;lastRpm=-10;
+        Log("全速开关已确认，原模式 "+initial);
+    }
+    bool Restore(){lock(policy) return RestoreCore();}
+    bool RestoreCore(){
+        policy.Reset();
+        try{if(!floors.Release(fw))return false;}catch(Exception ex){Log(ex.Message);return false;}
+        if(!owned)return true;
+        for(int i=0;i<3;i++){
+            try{
+                int mode=fw.Mode;
+                if(mode==255){
+                    if(fw.Full)fw.SetFull(false);
+                    if(initial!=255 && Plugged && fw.Mode==255) fw.SetMode(initial);
+                }
+                if(fw.Full)throw new Exception("仍在全速");
+                Log("已解除全速，模式 "+fw.Mode);
+                owned=false;lastRpm=-10;return true;
+            }catch(Exception ex){Log("恢复重试 "+ex.Message);Thread.Sleep(250);}
+        }
+        return false;
+    }
+    void StopPolicy(string reason){
+        paused=true;
+        bool ok=Restore();
+        if(!ok)reason="恢复未确认，请按 Fn+Q 切换模式并检查全速开关";
+        state.Text=reason=="已暂停" ? reason : "已暂停  ·  "+reason;
+        pause.Text="重新启用自动散热";
+        rpm.Text="请检查 Core Temp、供电和联想模式";
+        icon.Text="拯救者散热已暂停";
+        PaintIcon("Ⅱ",Color.DimGray);
+        Notify(reason);
+    }
+    void Tick(){lock(policy) TickCore();}
+    void TickCore(){
+        if(closing || paused)return;
+        try{
+            double now=clock.Elapsed.TotalSeconds;
+
+            double hot=sensor.Read(now);
+            if(!Plugged)throw new Exception("未接交流电，请插电后重新启用");
+            int mode=fw.Mode;
+            bool full=fw.Full;
+            if(last<0){
+                if(Process.GetProcessesByName("Lenovo Fan Controller").Length>0)throw new Exception("请先退出 Legion Fan Controller 编辑器");
+                if(mode!=3) throw new Exception("请先切到野兽模式");
+                if(full)throw new Exception("请先在 Legion Zone 关闭手动全速");
+                initial=mode;
+                floors.Begin(fw);
+                Log("开始监测，原模式 "+initial);
+            }
+            if(mode!=(owned ? 255 : initial) || full!=owned)throw new Exception("检测到手动切换，已让出风扇控制");
+            last=now;
+            policy.Next(hot,sensor.LastChange);
+            if(policy.Full && !owned){
+                if(!floors.Release(fw))throw new Exception("无法恢复原厂表");
+                Boost(now);
+            }else if(!policy.Full && owned){
+                if(!Restore())throw new Exception("解除全速未获确认");
+                floors.Begin(fw);
+            }else if(!owned){
+                floors.Set(fw,policy.Floor);
+            }
+            if(now-lastRpm>=2){
+                foreach(var proc in Process.GetProcessesByName("Lenovo Fan Controller")){
+                    proc.Dispose();throw new Exception("检测到曲线编辑器，多档控制暂停");
+                }
+                if(!owned && !floors.Valid())throw new Exception("风扇表校验失败，请检查模式");
+                speed1=fw.Rpm(0);speed2=fw.Rpm(1);lastRpm=now;
+                if(owned && now-started>12 && Math.Min(speed1,speed2)<4000)
+                    throw new Exception("全速指令下转速偏低，请检查两侧风扇");
+            }
+            string label=owned ? "应急全速" : floors.Limit==0 ? "原厂自动" : "最低 "+(floors.Limit*100);
+            state.Text=string.Format("最高核心 {0:0.#}°C  ·  {1}",hot,label);
+            rpm.Text=string.Format("双风扇  {0} / {1} 转/分",speed1,speed2);
+            icon.Text=state.Text+"\n"+rpm.Text;
+            PaintIcon(Math.Round(hot,MidpointRounding.AwayFromZero).ToString(),owned ? Color.FromArgb(186,66,15) : floors.Limit>0 ? Color.FromArgb(34,88,180) : Color.FromArgb(8,105,125));
+            if(now-lastTrace>=3 || recent!=label){Log(state.Text+"  "+rpm.Text);lastTrace=now;recent=label;}
+        }catch(FileNotFoundException){StopPolicy("请启动 Core Temp，再右键重新启用");}
+        catch(Exception ex){StopPolicy(ex.Message);}
+    }
+    protected override void ExitThreadCore(){
+        closing=true;
+        timer.Stop();
+        SystemEvents.SessionEnding-=OnEnd;
+        SystemEvents.PowerModeChanged-=OnPower;
+        if(!Restore())MessageBox.Show("恢复未确认，请按 Fn+Q 切换模式并检查是否已解除全速。");
+        icon.Visible=false;icon.Dispose();
+        if(drawing!=null)drawing.Dispose();
+        timer.Dispose();
+        base.ExitThreadCore();
+    }
+    [STAThread]
+    static void Main(string[] args){
+        Application.EnableVisualStyles();
+        bool first;
+        using(var single=new Mutex(true,@"Local\Y9000P_82JD_CoreFan_v1",out first)){
+            if(!first){MessageBox.Show("已有调速程序在运行，请先退出。");return;}
+            try{
+                if(args.Length==1 && args[0]=="/trace"){
+                    var folder=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,@"..\work"));
+                    if(Directory.Exists(folder)){
+                        var file=Path.Combine(folder,"Multi-"+DateTime.Now.ToString("HHmmssfff")+".log");
+                        trace=new StreamWriter(new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite));
+                        trace.AutoFlush=true;
+                    }
+                }
+                using(var device=new Firmware())
+                using(var app=new FanTray(device)){
+                    try{Application.Run(app);}finally{app.Restore();}
+                }
+            }catch(Exception ex){Log(ex.ToString());MessageBox.Show(ex.Message,"拯救者多档散热");}
+            finally{if(trace!=null) trace.Dispose();}
+        }
+    }
+}
