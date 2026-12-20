@@ -15,11 +15,13 @@ using Microsoft.Win32;
 
 // This profile is specific to 82JD H1CN58WW in firmware performance mode.
 sealed class Policy {
+    public const int SampleMs=2000;
+    public const int MeanSeconds=10, TrendSeconds=16;
     public int Floor {get;private set;}
     public bool Full {get;private set;}
     public double Average {get;private set;}
     public bool Falling {get;private set;}
-    struct Sample { public double Time, Hot, Mean; }
+    struct Sample { public double Time, Hot; }
     readonly List<Sample> window=new List<Sample>();
     double below=-1, over=-1, severe=-1, previous=-1, changed=-10, first;
     public void Reset(){
@@ -31,44 +33,69 @@ sealed class Policy {
         if(since<0)since=now;
         return now-since;
     }
+    static int Target(double t){
+        return t>=88 ? 42 : t>=85 ? 38 : t>80 ? 34 : t>=76 ? 30 : t>=71 ? 27 : t>=66 ? 24 : 0;
+    }
+    void Observe(double raw,double now){
+        while(window.Count>0 && window[0].Time<=now-TrendSeconds)window.RemoveAt(0);
+        window.Add(new Sample{Time=now,Hot=raw});
+        double sum=0, older=0, recent=0;
+        int count=0, nOld=0, nNew=0;
+        foreach(Sample s in window){
+            double age=now-s.Time;
+            if(age<MeanSeconds){sum+=s.Hot;count++;}
+            if(age<TrendSeconds/2){recent+=s.Hot;nNew++;}
+            else {older+=s.Hot;nOld++;}
+        }
+        Average=sum/count;
+        // Compare two 8-second blocks. Do not wait for old, cooler history
+        // to expire before responding to a new rise.
+        Falling=nOld>=3 && nNew>=3 && recent/nNew<=older/nOld-1 && raw<=recent/nNew+1;
+    }
     public void Next(double raw,double now){
         if(now<=previous)return;
-        // Never count a gap as sustained heat or as a safe cooldown.
-        if(previous<0 || now-previous>2){
-            below=over=severe=-1;first=now;window.Clear();
+        // A long sampling gap must not count towards sustained heat or cooldown.
+        if(previous<0 || now-previous>4){
+            below=over=severe=-1;first=now;window.Clear();Average=0;
         }
         previous=now;
-        while(window.Count>1 && window[1].Time<=now-5)window.RemoveAt(0);
-        double sum=raw;
-        int count=1;
-        for(int i=window.Count-1;i>=0 && window[i].Time>now-3;i--){
-            sum+=window[i].Hot;count++;
-        }
-        double t=Average=sum/count;
-        Falling=window.Count>0 && window[0].Time<=now-5 && t<=window[0].Mean-1;
-        window.Add(new Sample{Time=now,Hot=raw,Mean=t});
-        double warm=Held(ref over,t>80,now);
-        double high=Held(ref severe,t>=88,now);
+        double priorMean=Average;
+        Observe(raw,now);
+        double t=Average;
+        bool ready=now-first>=MeanSeconds && window.Count>=4;
+        // Start timing on actual heat, even when the mean is still low.
+        // A brief dip may be bridged by the mean, but never start full speed
+        // on a cool sample or solely because of stale heat.
+        double warm=Held(ref over,raw>80 || (ready && t>80),now);
+        double high=Held(ref severe,raw>=88 || (ready && t>=88),now);
         if(Full){
             if(Held(ref below,raw<=76 && t<=76,now)>=10){
                 Full=false;below=over=severe=-1;
             }
             return;
         }
-        if(raw>=95 || (!Falling && (high>=15 || warm>=45))){
+        int n=window.Count;
+        bool retreat=n>=3 && raw<window[n-2].Hot && window[n-2].Hot<window[n-3].Hot;
+        bool cooling=Falling || retreat || (n>=2 && raw<=window[n-2].Hot && raw<=t-1);
+        if(raw>=95 || (!cooling && ((raw>=88 && high>=15) || (raw>80 && warm>=45)))){
             Full=true;Floor=0;below=-1;return;
         }
-        if(now-first<3)return;
-        int goal=t>=88 ? 42 : t>=85 ? 38 : t>80 ? 34 : t>=76 ? 30 : t>=71 ? 27 : t>=66 ? 24 : 0;
-        if(t>80 && warm>=5 && !Falling)goal=Math.Max(goal,Math.Min(42,Floor+3));
-        if(goal>Floor && !Falling){
+        // Three consecutive hot samples respond within ~4-6 s, independently
+        // of the 10-second mean. A single spike cannot choose the fast target.
+        double sustained=n<3 ? 0 : Math.Min(raw,Math.Min(window[n-2].Hot,window[n-3].Hot));
+        bool fast=sustained>80;
+        if(!ready && !fast)return;
+        int goal=ready ? Target(t) : 0;
+        int rise=ready ? Math.Min(Target(raw),Math.Min(goal,Target(priorMean))) : 0;
+        if(fast)rise=Math.Max(rise,Target(sustained));
+        if(fast && now-changed>=5)rise=Math.Max(rise,Math.Min(42,Floor+3));
+        if(rise>Floor && !cooling){
             below=-1;
-            // Normal steps are time-limited independently of the sampling rate.
-            if(now-changed<5 && t<88)return;
-            if(t>=88 || warm>=5) Floor=goal;
-            else Floor=Math.Min(goal,Math.Max(24,Floor+3));
+            // Allow the first hot target through even after a normal step.
+            if(now-changed<5 && !(fast && Floor<Target(sustained)))return;
+            Floor=fast ? rise : Math.Min(rise,Math.Max(24,Floor+3));
             changed=now;
-        }else if(Held(ref below,t<=77 && goal<Floor,now)>=10 && now-changed>=5){
+        }else if(Held(ref below,ready && !fast && raw<=80 && t<=77 && goal<Floor,now)>=10 && now-changed>=5){
             Floor=Math.Max(goal,Floor-3);
             if(Floor<24)Floor=0;
             changed=now;
@@ -185,7 +212,7 @@ sealed class FanTray : ApplicationContext {
     bool paused, owned, closing;
     int initial;
     double last=-1, lastRpm=-10, lastTrace=-60, started;
-    int speed1, speed2;
+    int speed1, speed2, samples;
     string recent="", iconKey="";
     Icon drawing;
     static StreamWriter trace;
@@ -237,7 +264,7 @@ sealed class FanTray : ApplicationContext {
         icon.Text="拯救者多档散热";
         PaintIcon("°C",Color.SteelBlue);
         icon.Visible=true;
-        timer.Interval=500;
+        timer.Interval=Policy.SampleMs;
         timer.Tick+=delegate{Tick();};timer.Start();
         SystemEvents.SessionEnding+=OnEnd;
         SystemEvents.PowerModeChanged+=OnPower;
@@ -294,6 +321,7 @@ sealed class FanTray : ApplicationContext {
         try{
             if(sensor==null)sensor=new Sensor();
             double hot=sensor.Read();
+            samples++;
             double now=clock.Elapsed.TotalSeconds;
             if(!Plugged)throw new Exception("未接交流电，请插电后重新启用");
             int mode=fw.Mode;
@@ -319,7 +347,7 @@ sealed class FanTray : ApplicationContext {
             }else if(!owned){
                 floors.Set(fw,policy.Floor);
             }
-            if(now-lastRpm>=2){
+            if(now-lastRpm>=1.8){
                 foreach(var proc in Process.GetProcessesByName("Lenovo Fan Controller")){
                     proc.Dispose();throw new Exception("检测到曲线编辑器，多档控制暂停");
                 }
@@ -329,11 +357,11 @@ sealed class FanTray : ApplicationContext {
                     throw new Exception("全速指令下转速偏低，请检查两侧风扇");
             }
             string label=owned ? "应急全速" : floors.Limit==0 ? "原厂自动" : "最低 "+(floors.Limit*100);
-            state.Text=string.Format("DTS {0:0}°C  ·  3秒均温 {1:0.0}°C  ·  {2}",hot,mean,label);
+            state.Text=string.Format("DTS {0:0}°C  ·  {3}秒均温 {1:0.0}°C  ·  {2}",hot,mean,label,Policy.MeanSeconds);
             rpm.Text=string.Format("双风扇  {0} / {1} 转/分",speed1,speed2);
             icon.Text=state.Text+"\n"+rpm.Text;
             PaintIcon(Math.Round(hot,MidpointRounding.AwayFromZero).ToString(),owned ? Color.FromArgb(186,66,15) : floors.Limit>0 ? Color.FromArgb(34,88,180) : Color.FromArgb(8,105,125));
-            if(now-lastTrace>=3 || recent!=label){Log(state.Text+"  "+rpm.Text);lastTrace=now;recent=label;}
+            if(now-lastTrace>=3 || recent!=label){Log(state.Text+"  "+rpm.Text+"  采样 #"+samples);lastTrace=now;recent=label;}
         }catch(Exception ex){StopPolicy(ex.Message);}
     }
     protected override void ExitThreadCore(){
