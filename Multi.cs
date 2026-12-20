@@ -1,12 +1,11 @@
 // GPL-3.0. Controller for the measured 82JD performance profile only.
 using LegionFanController.Hardware;
 // Y9000P 2021H (82JD) / H1CN58WW. Build with .NET Framework 4.8, x64, Windows Forms.
-// Core Temp layout https://www.alcpu.com/CoreTemp/developers.html
 // Only raises RPM entries temporarily. No threshold, startup or power limit changes.
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.IO.MemoryMappedFiles;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Management;
 using System.Threading;
@@ -16,43 +15,63 @@ using Microsoft.Win32;
 
 // This profile is specific to 82JD H1CN58WW in firmware performance mode.
 sealed class Policy {
-    public int Floor;
-    public bool Full;
-    double below=-1, over=-1, severe=-1, previous=-1, previousT, lastDrop=-1;
-    public void Reset(){Full=false;Floor=0;previous=below=over=severe=lastDrop=-1;}
+    public int Floor {get;private set;}
+    public bool Full {get;private set;}
+    public double Average {get;private set;}
+    public bool Falling {get;private set;}
+    struct Sample { public double Time, Hot, Mean; }
+    readonly List<Sample> window=new List<Sample>();
+    double below=-1, over=-1, severe=-1, previous=-1, changed=-10, first;
+    public void Reset(){
+        Full=false;Floor=0;changed=-10;previous=below=over=severe=-1;
+        window.Clear();Falling=false;Average=0;
+    }
     static double Held(ref double since,bool condition,double now){
         if(!condition){since=-1;return 0;}
         if(since<0)since=now;
         return now-since;
     }
-    public void Next(double t,double now){
-        if(previous==now)return;
-        if(previous<0 || now-previous>8){below=over=severe=-1;previousT=t;}
-        bool falling=previous>=0 && t<previousT;
-        previous=now;previousT=t;
+    public void Next(double raw,double now){
+        if(now<=previous)return;
+        // Never count a gap as sustained heat or as a safe cooldown.
+        if(previous<0 || now-previous>2){
+            below=over=severe=-1;first=now;window.Clear();
+        }
+        previous=now;
+        while(window.Count>1 && window[1].Time<=now-5)window.RemoveAt(0);
+        double sum=raw;
+        int count=1;
+        for(int i=window.Count-1;i>=0 && window[i].Time>now-3;i--){
+            sum+=window[i].Hot;count++;
+        }
+        double t=Average=sum/count;
+        Falling=window.Count>0 && window[0].Time<=now-5 && t<=window[0].Mean-1;
+        window.Add(new Sample{Time=now,Hot=raw,Mean=t});
         double warm=Held(ref over,t>80,now);
         double high=Held(ref severe,t>=88,now);
         if(Full){
-            if(Held(ref below,t<=76,now)>=9) Reset();
+            if(Held(ref below,raw<=76 && t<=76,now)>=10){
+                Full=false;below=over=severe=-1;
+            }
             return;
         }
-        if(t>=95 || (!falling && (high>=14 || warm>=44))){
+        if(raw>=95 || (!Falling && (high>=15 || warm>=45))){
             Full=true;Floor=0;below=-1;return;
         }
+        if(now-first<3)return;
         int goal=t>=88 ? 42 : t>=85 ? 38 : t>80 ? 34 : t>=76 ? 30 : t>=71 ? 27 : t>=66 ? 24 : 0;
-        if(t>80 && warm>=4 && !falling)goal=Math.Max(goal,Math.Min(42,Floor+3));
-        if(goal>Floor && !falling){
-            // Filter one isolated peak unless it is near the emergency threshold.
-            if(t>=88 || t>80 && warm>=4) Floor=goal;
+        if(t>80 && warm>=5 && !Falling)goal=Math.Max(goal,Math.Min(42,Floor+3));
+        if(goal>Floor && !Falling){
+            below=-1;
+            // Normal steps are time-limited independently of the sampling rate.
+            if(now-changed<5 && t<88)return;
+            if(t>=88 || warm>=5) Floor=goal;
             else Floor=Math.Min(goal,Math.Max(24,Floor+3));
-            below=-1; lastDrop=now;
-        }else{
-            double cool=Held(ref below,t<=77 && goal<Floor,now);
-            if(cool>=9 && now-lastDrop>=4){
-                Floor=Math.Max(goal,Floor-3);
-                if(Floor<24)Floor=0;
-                lastDrop=now;
-            }
+            changed=now;
+        }else if(Held(ref below,t<=77 && goal<Floor,now)>=10 && now-changed>=5){
+            Floor=Math.Max(goal,Floor-3);
+            if(Floor<24)Floor=0;
+            changed=now;
         }
     }
 }
@@ -111,29 +130,6 @@ sealed class FloorControl {
         return true;
     }
 }
-sealed class Sensor {
-    byte[] previous;
-    public double LastChange = -1;
-    public double Read(double now) {
-        byte[] raw=new byte[2692];
-        using(var file=MemoryMappedFile.OpenExisting("CoreTempMappingObjectEx", MemoryMappedFileRights.Read))
-        using(var view=file.CreateViewAccessor(0,raw.Length,MemoryMappedFileAccess.Read))
-            if(view.ReadArray<byte>(0,raw,0,raw.Length)!=raw.Length) throw new Exception("Core Temp 数据不完整");
-        if(BitConverter.ToInt32(raw,1536)!=8 || BitConverter.ToInt32(raw,1540)!=1 ||
-           BitConverter.ToInt32(raw,2688)<2 || raw[2684]!=0 || raw[2685]!=0)
-            throw new Exception("请使用 Core Temp 的 8 核实际温度（摄氏度），关闭距 TjMax 温差显示");
-        double hot=0;
-        for(int i=0;i<8;i++){
-            float c=BitConverter.ToSingle(raw,1544+4*i);
-            if(!(c>=1 && c<=115)) throw new Exception("核心温度数据异常");
-            hot=Math.Max(hot,c);
-        }
-        if(previous==null || !System.Linq.Enumerable.SequenceEqual(previous,raw)) LastChange=now;
-        previous=raw;
-        if(now-LastChange>16) throw new Exception("Core Temp 超过 16 秒没有刷新");
-        return hot;
-    }
-}
 sealed class Firmware : IDisposable {
     ManagementObject fan, game;
     static ManagementObject Find(string name){
@@ -181,7 +177,7 @@ sealed class FanTray : ApplicationContext {
     readonly Firmware fw;
     readonly FloorControl floors=new FloorControl();
     readonly Policy policy=new Policy();
-    readonly Sensor sensor=new Sensor();
+    Sensor sensor;
     readonly Stopwatch clock=Stopwatch.StartNew();
     readonly NotifyIcon icon=new NotifyIcon();
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
@@ -227,7 +223,7 @@ sealed class FanTray : ApplicationContext {
         var menu=new ContextMenuStrip();
         menu.Items.Add(state);menu.Items.Add(rpm);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Core Temp 多档  ·  2400–4200 转/分").Enabled=false;
+        menu.Items.Add("Intel DTS 多档  ·  2400–4200 转/分").Enabled=false;
         menu.Items.Add("持续过热或 ≥95°C 才强制全速").Enabled=false;
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(pause);
@@ -241,7 +237,7 @@ sealed class FanTray : ApplicationContext {
         icon.Text="拯救者多档散热";
         PaintIcon("°C",Color.SteelBlue);
         icon.Visible=true;
-        timer.Interval=1000;
+        timer.Interval=500;
         timer.Tick+=delegate{Tick();};timer.Start();
         SystemEvents.SessionEnding+=OnEnd;
         SystemEvents.PowerModeChanged+=OnPower;
@@ -264,6 +260,7 @@ sealed class FanTray : ApplicationContext {
     bool Restore(){lock(policy) return RestoreCore();}
     bool RestoreCore(){
         policy.Reset();
+        if(sensor!=null){sensor.Dispose();sensor=null;}
         try{if(!floors.Release(fw))return false;}catch(Exception ex){Log(ex.Message);return false;}
         if(!owned)return true;
         for(int i=0;i<3;i++){
@@ -286,7 +283,7 @@ sealed class FanTray : ApplicationContext {
         if(!ok)reason="恢复未确认，请按 Fn+Q 切换模式并检查全速开关";
         state.Text=reason=="已暂停" ? reason : "已暂停  ·  "+reason;
         pause.Text="重新启用自动散热";
-        rpm.Text="请检查 Core Temp、供电和联想模式";
+        rpm.Text="请检查 PawnIO、供电和联想模式";
         icon.Text="拯救者散热已暂停";
         PaintIcon("Ⅱ",Color.DimGray);
         Notify(reason);
@@ -295,9 +292,9 @@ sealed class FanTray : ApplicationContext {
     void TickCore(){
         if(closing || paused)return;
         try{
+            if(sensor==null)sensor=new Sensor();
+            double hot=sensor.Read();
             double now=clock.Elapsed.TotalSeconds;
-
-            double hot=sensor.Read(now);
             if(!Plugged)throw new Exception("未接交流电，请插电后重新启用");
             int mode=fw.Mode;
             bool full=fw.Full;
@@ -307,11 +304,12 @@ sealed class FanTray : ApplicationContext {
                 if(full)throw new Exception("请先在 Legion Zone 关闭手动全速");
                 initial=mode;
                 floors.Begin(fw);
-                Log("开始监测，原模式 "+initial);
+                Log("开始监测 Intel DTS 8 核，原模式 "+initial);
             }
             if(mode!=(owned ? 255 : initial) || full!=owned)throw new Exception("检测到手动切换，已让出风扇控制");
             last=now;
-            policy.Next(hot,sensor.LastChange);
+            policy.Next(hot,now);
+            double mean=policy.Average;
             if(policy.Full && !owned){
                 if(!floors.Release(fw))throw new Exception("无法恢复原厂表");
                 Boost(now);
@@ -331,13 +329,12 @@ sealed class FanTray : ApplicationContext {
                     throw new Exception("全速指令下转速偏低，请检查两侧风扇");
             }
             string label=owned ? "应急全速" : floors.Limit==0 ? "原厂自动" : "最低 "+(floors.Limit*100);
-            state.Text=string.Format("最高核心 {0:0.#}°C  ·  {1}",hot,label);
+            state.Text=string.Format("DTS {0:0}°C  ·  3秒均温 {1:0.0}°C  ·  {2}",hot,mean,label);
             rpm.Text=string.Format("双风扇  {0} / {1} 转/分",speed1,speed2);
             icon.Text=state.Text+"\n"+rpm.Text;
             PaintIcon(Math.Round(hot,MidpointRounding.AwayFromZero).ToString(),owned ? Color.FromArgb(186,66,15) : floors.Limit>0 ? Color.FromArgb(34,88,180) : Color.FromArgb(8,105,125));
             if(now-lastTrace>=3 || recent!=label){Log(state.Text+"  "+rpm.Text);lastTrace=now;recent=label;}
-        }catch(FileNotFoundException){StopPolicy("请启动 Core Temp，再右键重新启用");}
-        catch(Exception ex){StopPolicy(ex.Message);}
+        }catch(Exception ex){StopPolicy(ex.Message);}
     }
     protected override void ExitThreadCore(){
         closing=true;
@@ -360,7 +357,7 @@ sealed class FanTray : ApplicationContext {
                 if(args.Length==1 && args[0]=="/trace"){
                     var folder=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,@"..\work"));
                     if(Directory.Exists(folder)){
-                        var file=Path.Combine(folder,"Multi-"+DateTime.Now.ToString("HHmmssfff")+".log");
+                        var file=Path.Combine(folder,"Multi-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log");
                         trace=new StreamWriter(new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite));
                         trace.AutoFlush=true;
                     }
