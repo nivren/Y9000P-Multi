@@ -139,6 +139,9 @@ sealed class FloorControl {
         if(!At(value))throw new Exception("风扇档位回读失败");
         limit=value;dirty=value>0;
     }
+    public void Reconnect(){
+        if(ready && dirty && !ECUtils.Reinit())throw new Exception("等待 PawnIO 重新连接");
+    }
     public bool Valid(){return ready && StockProfile() && At(limit);}
     public bool Release(Firmware fw){
         if(dirty){
@@ -173,7 +176,13 @@ sealed class Firmware : IDisposable {
         }
         string bios=Convert.ToString(Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS","BIOSVersion",""));
         if(bios!="H1CN58WW") throw new Exception("仅支持本机 H1CN58WW。");
-        fan=Find("LENOVO_FAN_METHOD"); game=Find("LENOVO_GAMEZONE_DATA");
+    }
+    public void Bind(){
+        var nextFan=Find("LENOVO_FAN_METHOD");
+        ManagementObject nextGame;
+        try{nextGame=Find("LENOVO_GAMEZONE_DATA");}
+        catch{nextFan.Dispose();throw;}
+        Dispose();fan=nextFan;game=nextGame;
     }
     static object Call(ManagementObject target,string method,string read,string arg,object val){
         using(var input=arg==null ? null : target.GetMethodParameters(method)) {
@@ -198,7 +207,47 @@ sealed class Firmware : IDisposable {
         for(int i=0;i<8;i++){Thread.Sleep(120); if(Full==on) return;}
         throw new Exception("固件未确认全速开关");
     }
-    public void Dispose(){fan.Dispose();game.Dispose();}
+    public void Dispose(){if(fan!=null)fan.Dispose();if(game!=null)game.Dispose();fan=game=null;}
+}
+// Session state is independent of the short-lived emergency full-speed mode.
+sealed class AutoMode {
+    public int Original {get;private set;}
+    public bool Waiting {get;private set;}
+    public bool Paused {get;private set;}
+    public bool Active {get;private set;}
+    public double Due {get;private set;}
+    public int Failures {get;private set;}
+    public void Remember(int mode){
+        if(mode!=1 && mode!=2 && mode!=3 && mode!=255)
+            throw new InvalidOperationException("无法识别联想模式 "+mode);
+        if(Original==0)Original=mode;
+    }
+    public int ReturnTarget(int current,bool full,bool ac){
+        return ac && current==3 && !full && Original!=3 ? Original : 0;
+    }
+    public void Start(){
+        Paused=false;Active=false;Waiting=false;Due=0;Failures=0;
+    }
+    public void Pause(){
+        Paused=true;Active=false;Waiting=false;
+    }
+    public void Forget(){Original=0;}
+    public void Wake(double now){
+        if(Paused)return;
+        Active=false;Due=now+6;Failures=0;
+    }
+    public bool Ready(bool ac,double now){
+        if(Paused)return false;
+        if(!ac){Active=false;Waiting=true;return false;}
+        if(Waiting){Waiting=false;Wake(now);}
+        return now>=Due;
+    }
+    public bool Retry(double now){
+        if(Active || Paused || ++Failures>=10)return false;
+        Due=now+4;
+        return true;
+    }
+    public void Confirm(){Active=true;Failures=0;}
 }
 sealed class FanTray : ApplicationContext {
     readonly Firmware fw;
@@ -209,9 +258,10 @@ sealed class FanTray : ApplicationContext {
     readonly NotifyIcon icon=new NotifyIcon();
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
     readonly ToolStripMenuItem state=new ToolStripMenuItem("准备中"), rpm=new ToolStripMenuItem("检查风扇"), pause=new ToolStripMenuItem("暂停并恢复原模式");
-    bool paused, owned, closing;
-    int initial;
-    double last=-1, lastRpm=-10, lastTrace=-60, started;
+    readonly AutoMode session=new AutoMode();
+    bool owned, closing, suspended, cleanup;
+    DateTime lastTick=DateTime.UtcNow;
+    double lastRpm=-10, lastTrace=-60, started;
     int speed1, speed2, samples;
     string recent="", iconKey="";
     Icon drawing;
@@ -250,12 +300,15 @@ sealed class FanTray : ApplicationContext {
         var menu=new ContextMenuStrip();
         menu.Items.Add(state);menu.Items.Add(rpm);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("接电自动切换野兽模式 · 唤醒后恢复").Enabled=false;
         menu.Items.Add("Intel DTS 多档  ·  2400–4200 转/分").Enabled=false;
         menu.Items.Add("持续过热或 ≥95°C 才强制全速").Enabled=false;
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(pause);
         pause.Click+=delegate{
-            if(paused){paused=false; pause.Text="暂停并恢复原模式";last=-1;Tick();}
+            if(session.Paused){
+                session.Start();suspended=false;lastTick=DateTime.UtcNow;pause.Text="暂停并恢复原模式";Tick();
+            }
             else StopPolicy("已暂停");
         };
         menu.Items.Add("恢复原模式并退出",null,delegate{ExitThread();});
@@ -269,23 +322,65 @@ sealed class FanTray : ApplicationContext {
         SystemEvents.SessionEnding+=OnEnd;
         SystemEvents.PowerModeChanged+=OnPower;
         Tick();
-        if(!paused) Notify("已启动。托盘数字显示最热核心温度，橙色表示全速。右键可暂停或退出。");
+        if(session.Active) Notify("野兽模式已就绪。唤醒后自动恢复调速，右键暂停或退出可恢复原模式。");
     }
-    void OnEnd(object sender,SessionEndingEventArgs e){Restore();}
+    void OnEnd(object sender,SessionEndingEventArgs e){lock(policy){session.Pause();Restore();}}
     void OnPower(object sender,PowerModeChangedEventArgs e){
-        if(e.Mode==PowerModes.Suspend) {lock(policy){ Restore();last=-1; }}
+        lock(policy){
+            if(closing || session.Paused)return;
+            if(e.Mode==PowerModes.Suspend){
+                suspended=true;lastTick=DateTime.UtcNow;
+                session.Wake(clock.Elapsed.TotalSeconds);
+                cleanup=!ReleaseControl();
+                Log("挂起，保留原模式 "+session.Original);
+            }else if(e.Mode==PowerModes.Resume){
+                ScheduleResume();
+            }
+        }
+    }
+    void ScheduleResume(){
+        suspended=false;cleanup=true;lastTick=DateTime.UtcNow;
+        session.Wake(clock.Elapsed.TotalSeconds);
+        Log("唤醒，等待供电和固件就绪");
+    }
+    void Pending(string message){
+        if(state.Text==message)return;
+        state.Text=message;rpm.Text="将自动重试，右键可暂停";
+        icon.Text=message;PaintIcon("…",Color.SteelBlue);Log(message);
+    }
+    static bool EditorOpen(){
+        var editors=Process.GetProcessesByName("Lenovo Fan Controller");
+        foreach(var p in editors)p.Dispose();
+        return editors.Length>0;
     }
     void Boost(double now){
-        if(fw.Full || fw.Mode!=initial || !Plugged) throw new Exception("运行模式已变化，请确认后恢复");
+        if(fw.Full || fw.Mode!=3 || !Plugged) throw new Exception("运行模式已变化，请确认后恢复");
         owned=true;
-        if(initial!=255){fw.SetMode(255);Thread.Sleep(350);}
+        fw.SetMode(255);Thread.Sleep(350);
         if(!Plugged || fw.Mode!=255)throw new Exception("未进入自定义模式");
         fw.SetFull(true);
         started=now;lastRpm=-10;
-        Log("全速开关已确认，原模式 "+initial);
+        Log("全速开关已确认，原模式 "+session.Original);
     }
-    bool Restore(){lock(policy) return RestoreCore();}
-    bool RestoreCore(){
+    bool Restore(){
+        lock(policy){
+            if(!ReleaseControl())return false;
+            if(session.Original==0)return true;
+            try{
+                int mode=fw.Mode;
+                int target=session.ReturnTarget(mode,fw.Full,Plugged);
+                if(target!=0){
+                    fw.SetMode(target);
+                    Log("已恢复原模式 "+target);
+                }
+                session.Forget();
+                return true;
+            }catch(Exception ex){Log("恢复原模式失败 "+ex.Message);return false;}
+        }
+    }
+    // Emergency cooldown, suspend and AC loss keep the original session target.
+    bool ReleaseControl(){
+        lastRpm=-10;
         policy.Reset();
         if(sensor!=null){sensor.Dispose();sensor=null;}
         try{if(!floors.Release(fw))return false;}catch(Exception ex){Log(ex.Message);return false;}
@@ -295,7 +390,7 @@ sealed class FanTray : ApplicationContext {
                 int mode=fw.Mode;
                 if(mode==255){
                     if(fw.Full)fw.SetFull(false);
-                    if(initial!=255 && Plugged && fw.Mode==255) fw.SetMode(initial);
+                    if(Plugged && fw.Mode==255) fw.SetMode(3);
                 }
                 if(fw.Full)throw new Exception("仍在全速");
                 Log("已解除全速，模式 "+fw.Mode);
@@ -305,7 +400,7 @@ sealed class FanTray : ApplicationContext {
         return false;
     }
     void StopPolicy(string reason){
-        paused=true;
+        session.Pause();
         bool ok=Restore();
         if(!ok)reason="恢复未确认，请按 Fn+Q 切换模式并检查全速开关";
         state.Text=reason=="已暂停" ? reason : "已暂停  ·  "+reason;
@@ -317,40 +412,67 @@ sealed class FanTray : ApplicationContext {
     }
     void Tick(){lock(policy) TickCore();}
     void TickCore(){
-        if(closing || paused)return;
+        if(closing || session.Paused)return;
+        var utc=DateTime.UtcNow;
+        // A timer gap also covers a missed power notification.
+        double now=clock.Elapsed.TotalSeconds;
+        if((utc-lastTick).TotalSeconds>25 || (suspended && now>=session.Due))ScheduleResume();
+        lastTick=utc;
+        if(suspended)return;
         try{
+            bool ac=Plugged;
+            if(!session.Ready(ac,now)){
+                if(!ac){
+                    if(!ReleaseControl())cleanup=true;
+                    Pending("等待交流电，接电后自动恢复");
+                }else Pending("等待联想固件就绪");
+                return;
+            }
+            if(EditorOpen()){StopPolicy("请先退出 Legion Fan Controller 编辑器");return;}
+            if(!session.Active){
+                fw.Bind();
+                if(cleanup){
+                    floors.Reconnect();
+                    if(!ReleaseControl())throw new Exception("上次控制尚未释放");
+                    cleanup=false;
+                }
+            }
             if(sensor==null)sensor=new Sensor();
             double hot=sensor.Read();
             samples++;
-            double now=clock.Elapsed.TotalSeconds;
-            if(!Plugged)throw new Exception("未接交流电，请插电后重新启用");
             int mode=fw.Mode;
             bool full=fw.Full;
-            if(last<0){
-                if(Process.GetProcessesByName("Lenovo Fan Controller").Length>0)throw new Exception("请先退出 Legion Fan Controller 编辑器");
-                if(mode!=3) throw new Exception("请先切到野兽模式");
-                if(full)throw new Exception("请先在 Legion Zone 关闭手动全速");
-                initial=mode;
+            if(!session.Active){
+                if(full){StopPolicy("请先关闭手动全速");return;}
+                session.Remember(mode);
+                if(mode!=3){
+                    if(!Plugged || fw.Mode!=mode || fw.Full)throw new Exception("供电或模式正在变化");
+                    Log("自动切换至野兽模式，当前 "+mode+"，原模式 "+session.Original);
+                    fw.SetMode(3);
+                    Thread.Sleep(350);
+                }
+                if(!Plugged || fw.Mode!=3 || fw.Full)throw new Exception("等待野兽模式生效");
                 floors.Begin(fw);
-                Log("开始监测 Intel DTS 8 核，原模式 "+initial);
+                session.Confirm();
+                Log("开始监测 Intel DTS 8 核，野兽模式已确认，原模式 "+session.Original);
+                recent="";
+            }else if(mode!=(owned ? 255 : 3) || full!=owned){
+                session.Forget();
+                StopPolicy("检测到手动切换，已让出风扇控制");return;
             }
-            if(mode!=(owned ? 255 : initial) || full!=owned)throw new Exception("检测到手动切换，已让出风扇控制");
-            last=now;
+            now=clock.Elapsed.TotalSeconds;
             policy.Next(hot,now);
             double mean=policy.Average;
             if(policy.Full && !owned){
                 if(!floors.Release(fw))throw new Exception("无法恢复原厂表");
                 Boost(now);
             }else if(!policy.Full && owned){
-                if(!Restore())throw new Exception("解除全速未获确认");
+                if(!ReleaseControl())throw new Exception("解除全速未获确认");
                 floors.Begin(fw);
             }else if(!owned){
                 floors.Set(fw,policy.Floor);
             }
             if(now-lastRpm>=1.8){
-                foreach(var proc in Process.GetProcessesByName("Lenovo Fan Controller")){
-                    proc.Dispose();throw new Exception("检测到曲线编辑器，多档控制暂停");
-                }
                 if(!owned && !floors.Valid())throw new Exception("风扇表校验失败，请检查模式");
                 speed1=fw.Rpm(0);speed2=fw.Rpm(1);lastRpm=now;
                 if(owned && now-started>12 && Math.Min(speed1,speed2)<4000)
@@ -362,7 +484,13 @@ sealed class FanTray : ApplicationContext {
             icon.Text=state.Text+"\n"+rpm.Text;
             PaintIcon(Math.Round(hot,MidpointRounding.AwayFromZero).ToString(),owned ? Color.FromArgb(186,66,15) : floors.Limit>0 ? Color.FromArgb(34,88,180) : Color.FromArgb(8,105,125));
             if(now-lastTrace>=3 || recent!=label){Log(state.Text+"  "+rpm.Text+"  采样 #"+samples);lastTrace=now;recent=label;}
-        }catch(Exception ex){StopPolicy(ex.Message);}
+        }catch(Exception ex){
+            if(session.Retry(clock.Elapsed.TotalSeconds)){
+                Log("初始化重试 "+session.Failures+" "+ex.Message);
+                cleanup=true;
+                Pending("等待温度和风扇接口就绪");
+            }else StopPolicy(ex.Message);
+        }
     }
     protected override void ExitThreadCore(){
         closing=true;

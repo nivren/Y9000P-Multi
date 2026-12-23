@@ -91,10 +91,46 @@ class Verify {
         p.Reset();Feed(p,0,20,55);p.Next(89,22);p.Next(89,24);p.Next(95,26);
         Check(p.Full,"95 overrides all filters");
     }
+    static void ModeTests(){
+        var s=new AutoMode();
+        Check(s.Ready(true,0),"AC startup");
+        foreach(int mode in new int[]{1,2,3,255}){
+            s.Remember(mode);
+            s.Confirm();
+            s.Wake(10);
+            Check(!s.Active && !s.Ready(true,15) && s.Ready(true,16),"resume grace");
+            s.Remember(2);
+            Check(s.Original==mode,"resume preserves initial mode");
+            s.Confirm();
+            Check(s.ReturnTarget(3,false,true)==(mode==3 ? 0 : mode),"restore initial");
+            Check(s.ReturnTarget(2,false,true)==0,"manual mode wins");
+            Check(s.ReturnTarget(3,true,true)==0,"manual full wins");
+            Check(s.ReturnTarget(3,false,false)==0,"no mode write on battery");
+            s.Forget();
+        }
+        s.Remember(1);
+        Check(!s.Ready(false,20) && s.Waiting && !s.Active,"battery standby");
+        Check(!s.Ready(true,100) && s.Ready(true,106),"reconnect grace");
+        s.Wake(108);
+        Check(!s.Ready(false,116) && !s.Ready(true,130) && s.Ready(true,136),"wake on battery");
+        Check(s.Original==1,"AC cycle preserves original");
+        s.Pause();s.Wake(200);
+        Check(s.Paused && !s.Ready(true,300) && !s.Retry(300),"manual pause persists");
+        s.Forget();s.Start();
+        Check(s.Ready(true,310) && s.Original==0,"explicit resume");
+        Check(s.Retry(310) && !s.Ready(true,313) && s.Ready(true,314),"retry delay");
+        for(int i=2;i<10;i++)Check(s.Retry(310+4*i),"transient failure");
+        Check(!s.Retry(360),"retry cap");
+        s.Start();s.Confirm();
+        Check(!s.Retry(400),"runtime faults stop");
+        bool rejected=false;
+        try{s.Remember(0);}catch(InvalidOperationException){rejected=true;}
+        Check(rejected && s.Original==0,"unknown mode");
+    }
     static int Main(string[] args){
         try{
-            Tests();
-            Console.WriteLine(n+" policy and DTS checks passed.");
+            Tests();ModeTests();
+            Console.WriteLine(n+" policy, mode and DTS checks passed.");
             if(Array.IndexOf(args,"--sensor")>=0){
                 using(var sensor=new Sensor()){
                     for(int i=0;i<20;i++){
