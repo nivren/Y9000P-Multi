@@ -12,6 +12,15 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using System.Reflection;
+
+[assembly: AssemblyTitle("LFanPilot")]
+[assembly: AssemblyProduct("LFanPilot")]
+[assembly: AssemblyCompany("nivren")]
+[assembly: AssemblyDescription("联想拯救者 Y9000P 2021H 多档散热工具")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyInformationalVersion("1.0.0")]
 
 // This profile is specific to 82JD H1CN58WW in firmware performance mode.
 sealed class Policy {
@@ -359,11 +368,13 @@ sealed class FanTray : ApplicationContext {
     }
     void Notify(string msg){
         Log(msg);
-        icon.ShowBalloonTip(4500,"拯救者多档散热",msg,ToolTipIcon.Info);
+        icon.ShowBalloonTip(4500,"LFanPilot",msg,ToolTipIcon.Info);
     }
     public FanTray(Firmware device){
         fw=device;
         var menu=new ContextMenuStrip();
+        menu.Items.Add("LFanPilot  ·  v1.0.0").Enabled=false;
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(state);menu.Items.Add(rpm);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("接电自动切换野兽模式 · 唤醒后恢复").Enabled=false;
@@ -377,10 +388,11 @@ sealed class FanTray : ApplicationContext {
             }
             else StopPolicy("已暂停");
         };
+        menu.Items.Add("关于 LFanPilot",null,delegate{MessageBox.Show("LFanPilot  v1.0.0\n联想拯救者 Y9000P 2021H 多档散热工具\n\nnivren  ·  GPL-3.0\ngithub.com/nivren/LFanPilot","关于 LFanPilot",MessageBoxButtons.OK,MessageBoxIcon.Information);});
         menu.Items.Add("恢复原模式并退出",null,delegate{ExitThread();});
         icon.ContextMenuStrip=menu;
         icon.DoubleClick+=delegate{Notify(state.Text+"\n"+rpm.Text+"\n右键可暂停或退出。");};
-        icon.Text="拯救者多档散热";
+        icon.Text="LFanPilot";
         PaintIcon("°C",Color.SteelBlue);
         icon.Visible=true;
         timer.Interval=Policy.SampleMs;
@@ -414,7 +426,7 @@ sealed class FanTray : ApplicationContext {
     void Pending(string message){
         if(state.Text==message)return;
         state.Text=message;rpm.Text="将自动重试，右键可暂停";
-        icon.Text=message;PaintIcon("…",Color.SteelBlue);Log(message);
+        icon.Text="LFanPilot · "+message;PaintIcon("…",Color.SteelBlue);Log(message);
     }
     static bool EditorOpen(){
         var editors=Process.GetProcessesByName("Lenovo Fan Controller");
@@ -474,7 +486,7 @@ sealed class FanTray : ApplicationContext {
         state.Text=reason=="已暂停" ? reason : "已暂停  ·  "+reason;
         pause.Text="重新启用自动散热";
         rpm.Text="请检查 PawnIO、供电和联想模式";
-        icon.Text="拯救者散热已暂停";
+        icon.Text="LFanPilot 已暂停";
         PaintIcon("Ⅱ",Color.DimGray);
         Notify(reason);
     }
@@ -571,7 +583,7 @@ sealed class FanTray : ApplicationContext {
             string label=owned ? "应急全速" : floors.Limit==0 ? "原厂自动" : "最低 "+(floors.Limit*100);
             state.Text=string.Format("DTS {0:0}°C  ·  {3}秒均温 {1:0.0}°C  ·  {2}",hot,mean,label,Policy.MeanSeconds);
             rpm.Text=string.Format("双风扇  {0} / {1} 转/分",speed1,speed2);
-            icon.Text=state.Text+"\n"+rpm.Text;
+            icon.Text="LFanPilot  "+state.Text+"\n"+speed1+" / "+speed2+" RPM";
             PaintIcon(Math.Round(hot,MidpointRounding.AwayFromZero).ToString(),owned ? Color.FromArgb(186,66,15) : floors.Limit>0 ? Color.FromArgb(34,88,180) : Color.FromArgb(8,105,125));
             if((verbose && now-lastTrace>=3) || recent!=label){Log(state.Text+"  "+rpm.Text+"  采样 #"+samples);lastTrace=now;recent=label;}
         }catch(Exception ex){
@@ -587,7 +599,7 @@ sealed class FanTray : ApplicationContext {
         timer.Stop();
         SystemEvents.SessionEnding-=OnEnd;
         SystemEvents.PowerModeChanged-=OnPower;
-        if(!Restore())MessageBox.Show("恢复未确认，请按 Fn+Q 切换模式并检查是否已解除全速。");
+        if(!Restore())MessageBox.Show("恢复未确认，请按 Fn+Q 切换模式并检查是否已解除全速。","LFanPilot");
         icon.Visible=false;icon.Dispose();
         if(drawing!=null)drawing.Dispose();
         timer.Dispose();
@@ -598,13 +610,13 @@ sealed class FanTray : ApplicationContext {
         Application.EnableVisualStyles();
         bool first;
         using(var single=new Mutex(true,@"Local\Y9000P_82JD_CoreFan_v1",out first)){
-            if(!first){MessageBox.Show("已有调速程序在运行，请先退出。");return;}
+            if(!first){MessageBox.Show("已有调速程序在运行，请先退出。","LFanPilot");return;}
             try{
                 try{
                     verbose=args.Length==1 && args[0]=="/trace";
-                    string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Y9000P-Multi","Logs");
+                    string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LFanPilot","Logs");
                     Directory.CreateDirectory(folder);
-                    string file=Path.Combine(folder,"Multi-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log");
+                    string file=Path.Combine(folder,"LFanPilot-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log");
                     trace=new StreamWriter(new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite));
                     trace.AutoFlush=true;
                 }catch{trace=null;}
@@ -612,7 +624,7 @@ sealed class FanTray : ApplicationContext {
                 using(var app=new FanTray(device)){
                     try{Application.Run(app);}finally{app.Restore();}
                 }
-            }catch(Exception ex){Log(ex.ToString());MessageBox.Show(ex.Message,"拯救者多档散热");}
+            }catch(Exception ex){Log(ex.ToString());MessageBox.Show(ex.Message,"LFanPilot");}
             finally{if(trace!=null) trace.Dispose();}
         }
     }

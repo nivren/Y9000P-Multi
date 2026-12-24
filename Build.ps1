@@ -14,11 +14,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
     & $csc /nologo /target:exe /platform:x64 /r:System.Drawing.dll /out:bin\AppIcon.exe AppIcon.cs
     if ($LASTEXITCODE -ne 0) { throw 'Icon generator build failed.' }
-    & .\bin\AppIcon.exe bin\Y9000P-Multi.ico
+    & .\bin\AppIcon.exe bin\LFanPilot.ico
     if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed.' }
-    & $csc /target:winexe /win32icon:bin\Y9000P-Multi.ico /win32manifest:app.manifest /optimize+ /out:bin\Y9000P-Multi.exe @common
+    & $csc /target:winexe /win32icon:bin\LFanPilot.ico /win32manifest:app.manifest /optimize+ /out:bin\LFanPilot.exe @common
     if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
-    Write-Output 'Built bin\Y9000P-Multi.exe'
+    Write-Output 'Built bin\LFanPilot.exe'
 } finally {
     Pop-Location
 }
