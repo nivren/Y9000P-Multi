@@ -102,6 +102,42 @@ sealed class Policy {
         }
     }
 }
+// H1CN58WW only. A mode readback can precede the EC table update.
+// Compare all backed-up rows before requesting a firmware profile reload.
+static class ProfileCheck {
+    static readonly int[] Address={0xC535,0xC551,0xC541,0xC560,0xC570,0xC580,0xC591,0xC5A0,0xC5B1,0xC5C0,0xC5D1};
+    static readonly int[] Length={1,9,9,10,10,10,10,10,10,10,10};
+    static readonly string[] Field={"档位数","风扇1","风扇2","加速","减速","CPU升温","CPU降温","GPU升温","GPU降温","HST升温","HST降温"};
+    static readonly byte[][] Stock={
+        new byte[]{9,17,19,21,23,26,29,35,38,0,18,18,21,24,26,29,35,38,0,5,5,5,5,2,2,2,2,2,0,5,5,5,5,2,2,2,2,2,0,127,127,127,127,127,127,127,127,127,0,127,127,127,127,127,127,127,127,0,0,54,54,54,54,62,67,70,76,127,0,50,50,50,50,59,63,66,71,0,0,37,41,44,127,127,127,127,127,127,0,34,38,41,127,127,127,127,127,0,0},
+        new byte[]{10,17,19,21,23,26,29,35,38,42,18,18,21,24,26,29,35,38,42,5,5,5,5,2,2,2,2,2,2,5,5,5,5,2,2,2,2,2,2,51,51,51,51,61,70,78,83,88,127,48,48,48,48,54,64,73,78,84,0,62,62,62,62,62,67,70,78,82,127,59,59,59,59,59,63,67,74,79,0,37,41,44,127,127,127,127,127,127,127,34,38,41,127,127,127,127,127,127,0},
+        new byte[]{10,17,19,21,23,26,29,35,38,45,18,18,21,24,26,29,35,38,45,5,5,5,5,2,2,2,2,2,2,5,5,5,5,2,2,2,2,2,2,51,51,51,51,61,70,74,78,81,127,48,48,48,48,54,64,71,74,77,0,68,68,68,68,68,71,74,77,79,127,63,63,63,63,63,68,71,73,76,0,37,41,44,127,127,127,127,127,127,127,34,38,41,127,127,127,127,127,127,0}
+    };
+    internal static byte[] Reference(int mode){return (byte[])Stock[mode-1].Clone();}
+    internal static int Identify(byte[] values,int previous){
+        for(int i=0;i<3;i++)if(System.Linq.Enumerable.SequenceEqual(values,Stock[i]))return i+1;
+        if(previous>=24 && previous<=42){
+            var expected=Reference(3);
+            for(int i=1;i<=18;i++)expected[i]=(byte)Math.Max((int)expected[i],previous);
+            if(System.Linq.Enumerable.SequenceEqual(values,expected))return 4;
+        }
+        return 0;
+    }
+    internal static int Read(int previous,out string detail){
+        var values=new List<byte>();
+        detail="";
+        for(int r=0;r<Address.Length;r++){
+            for(int j=0;j<Length[r];j++){
+                byte value=ECUtils.ReadECByte((ushort)(Address[r]+j));
+                byte expected=Stock[2][values.Count];
+                if(value!=expected && detail=="")
+                    detail=Field[r]+"["+(j+1)+"] "+value+"，预期 "+expected;
+                values.Add(value);
+            }
+        }
+        return Identify(values.ToArray(),previous);
+    }
+}
 sealed class FloorControl {
     static readonly byte[] Left={17,19,21,23,26,29,35,38,45}, Right={18,18,21,24,26,29,35,38,45};
     bool dirty,ready;
@@ -121,13 +157,26 @@ sealed class FloorControl {
                Matches(0xC5A0,new byte[]{68,68,68,68,68,71,74,77,79,127});
     }
     static bool At(int n){return Matches(0xC551,Raised(Left,n)) && Matches(0xC541,Raised(Right,n));}
+    public int Inspect(int previous,out string detail){
+        if(!ready){
+            if(!ECUtils.Init())throw new Exception("PawnIO 未就绪");
+            ready=true;
+        }
+        int chip=(ECUtils.ReadECByte(0x2000)<<8)|ECUtils.ReadECByte(0x2001);
+        if(chip!=0x8227)throw new Exception("EC 标识异常 "+chip.ToString("X4")+"，预期 8227");
+        return ProfileCheck.Read(previous,out detail);
+    }
     public void Begin(Firmware fw){
         if(!ready){
             if(!ECUtils.Init())throw new Exception("PawnIO 未就绪");
             ready=true;
         }
         if(fw.Mode!=3 || fw.Full || !Matches(0x2000,new byte[]{0x82,0x27}) || !StockProfile() || !At(0))
-            throw new Exception("需要原厂性能模式，未写入。请退出其他调速工具，并切回野兽模式。");
+            {
+                string detail;
+                int profile=Inspect(0,out detail);
+                throw new Exception("风扇表未就绪，模式 "+fw.Mode+"，全速 "+fw.Full+"，EC 表 "+profile+" "+detail);
+            }
         limit=0;dirty=false;
     }
     public void Set(Firmware fw,int value){
@@ -147,13 +196,19 @@ sealed class FloorControl {
         if(dirty){
             for(int i=0;i<3;i++){
                 try{
-                    if(fw.Mode!=3 || !StockProfile()){if(fw.Mode==3)return false;break;}
+                    if(fw.Mode!=3)break;
+                    if(!StockProfile()){
+                        string detail;
+                        int profile=Inspect(0,out detail);
+                        if(profile==1 || profile==2){dirty=false;break;}
+                        return false;
+                    }
                     if(!At(0)) ECWriter.WriteFanRpmPoints(Left,Right);
                     if(At(0))break;
                 }catch{if(i==2)return false;}
                 Thread.Sleep(100);
             }
-            if(fw.Mode==3 && !At(0))return false;
+            if(dirty && fw.Mode==3 && !At(0))return false;
         }
         limit=0;dirty=false;
         if(ready){ECUtils.Cleanup();ready=false;}
@@ -211,6 +266,15 @@ sealed class Firmware : IDisposable {
 }
 // Session state is independent of the short-lived emergency full-speed mode.
 sealed class AutoMode {
+    int suspect;
+    bool reloaded;
+    public bool RequestReload(int profile){
+        bool known=profile==1 || profile==2 || profile==4;
+        if(!known || Active || Paused || reloaded){suspect=0;return false;}
+        if(suspect!=profile){suspect=profile;return false;}
+        reloaded=true;
+        return true;
+    }
     public int Original {get;private set;}
     public bool Waiting {get;private set;}
     public bool Paused {get;private set;}
@@ -226,7 +290,7 @@ sealed class AutoMode {
         return ac && current==3 && !full && Original!=3 ? Original : 0;
     }
     public void Start(){
-        Paused=false;Active=false;Waiting=false;Due=0;Failures=0;
+        Paused=false;Active=false;Waiting=false;Due=0;Failures=0;suspect=0;reloaded=false;
     }
     public void Pause(){
         Paused=true;Active=false;Waiting=false;
@@ -234,7 +298,7 @@ sealed class AutoMode {
     public void Forget(){Original=0;}
     public void Wake(double now){
         if(Paused)return;
-        Active=false;Due=now+6;Failures=0;
+        Active=false;Due=now+6;Failures=0;suspect=0;reloaded=false;
     }
     public bool Ready(bool ac,double now){
         if(Paused)return false;
@@ -260,6 +324,8 @@ sealed class FanTray : ApplicationContext {
     readonly ToolStripMenuItem state=new ToolStripMenuItem("准备中"), rpm=new ToolStripMenuItem("检查风扇"), pause=new ToolStripMenuItem("暂停并恢复原模式");
     readonly AutoMode session=new AutoMode();
     bool owned, closing, suspended, cleanup;
+    int beforeSleep;
+    static bool verbose;
     DateTime lastTick=DateTime.UtcNow;
     double lastRpm=-10, lastTrace=-60, started;
     int speed1, speed2, samples;
@@ -268,7 +334,7 @@ sealed class FanTray : ApplicationContext {
     static StreamWriter trace;
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
     static void Log(string line){
-        try{ if(trace!=null && trace.BaseStream.Length<1048576)trace.WriteLine(DateTime.Now.ToString("HH:mm:ss.fff")+" "+line); }catch{}
+        try{ if(trace!=null && trace.BaseStream.Length<1048576)trace.WriteLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff")+" "+line); }catch{}
     }
     static bool Plugged {get{return SystemInformation.PowerStatus.PowerLineStatus==PowerLineStatus.Online;}}
     void PaintIcon(string title,Color bg){
@@ -330,6 +396,7 @@ sealed class FanTray : ApplicationContext {
             if(closing || session.Paused)return;
             if(e.Mode==PowerModes.Suspend){
                 suspended=true;lastTick=DateTime.UtcNow;
+                beforeSleep=floors.Limit;
                 session.Wake(clock.Elapsed.TotalSeconds);
                 cleanup=!ReleaseControl();
                 Log("挂起，保留原模式 "+session.Original);
@@ -339,6 +406,7 @@ sealed class FanTray : ApplicationContext {
         }
     }
     void ScheduleResume(){
+        if(session.Active)beforeSleep=floors.Limit;
         suspended=false;cleanup=true;lastTick=DateTime.UtcNow;
         session.Wake(clock.Elapsed.TotalSeconds);
         Log("唤醒，等待供电和固件就绪");
@@ -452,7 +520,29 @@ sealed class FanTray : ApplicationContext {
                     Thread.Sleep(350);
                 }
                 if(!Plugged || fw.Mode!=3 || fw.Full)throw new Exception("等待野兽模式生效");
+                string detail;
+                int profile=floors.Inspect(beforeSleep,out detail);
+                Log("初始化 WMI="+fw.Mode+" EC="+profile+" 休眠前下限="+beforeSleep+" "+detail);
+                if(session.RequestReload(profile)){
+                    // Only a confirmed stock table (or our previous floor).
+                    // Never write guessed EC values to correct a mismatch.
+                    string check;
+                    if(floors.Inspect(beforeSleep,out check)!=profile || EditorOpen() || !Plugged || fw.Full || fw.Mode!=3)
+                        throw new Exception("模式或风扇表正在变化");
+                    Log("两次确认模式与已知曲线不符，请求固件重新加载");
+                    fw.SetMode(2);
+                    Thread.Sleep(700);
+                    if(!Plugged || fw.Full || fw.Mode!=2 || EditorOpen())throw new Exception("等待联想模式稳定");
+                    fw.SetMode(3);
+                    Thread.Sleep(700);
+                    profile=floors.Inspect(beforeSleep,out detail);
+                    Log("重新加载后 WMI="+fw.Mode+" EC="+profile+" "+detail);
+                }
+                if(profile!=3)throw new Exception("风扇表未就绪，EC 表 "+profile+"，"+detail+"。未写入");
+                Thread.Sleep(350);
+                if(!Plugged || EditorOpen())throw new Exception("供电或调速工具状态已变化");
                 floors.Begin(fw);
+                beforeSleep=0;
                 session.Confirm();
                 Log("开始监测 Intel DTS 8 核，野兽模式已确认，原模式 "+session.Original);
                 recent="";
@@ -483,7 +573,7 @@ sealed class FanTray : ApplicationContext {
             rpm.Text=string.Format("双风扇  {0} / {1} 转/分",speed1,speed2);
             icon.Text=state.Text+"\n"+rpm.Text;
             PaintIcon(Math.Round(hot,MidpointRounding.AwayFromZero).ToString(),owned ? Color.FromArgb(186,66,15) : floors.Limit>0 ? Color.FromArgb(34,88,180) : Color.FromArgb(8,105,125));
-            if(now-lastTrace>=3 || recent!=label){Log(state.Text+"  "+rpm.Text+"  采样 #"+samples);lastTrace=now;recent=label;}
+            if((verbose && now-lastTrace>=3) || recent!=label){Log(state.Text+"  "+rpm.Text+"  采样 #"+samples);lastTrace=now;recent=label;}
         }catch(Exception ex){
             if(session.Retry(clock.Elapsed.TotalSeconds)){
                 Log("初始化重试 "+session.Failures+" "+ex.Message);
@@ -510,14 +600,14 @@ sealed class FanTray : ApplicationContext {
         using(var single=new Mutex(true,@"Local\Y9000P_82JD_CoreFan_v1",out first)){
             if(!first){MessageBox.Show("已有调速程序在运行，请先退出。");return;}
             try{
-                if(args.Length==1 && args[0]=="/trace"){
-                    var folder=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,@"..\work"));
-                    if(Directory.Exists(folder)){
-                        var file=Path.Combine(folder,"Multi-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log");
-                        trace=new StreamWriter(new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite));
-                        trace.AutoFlush=true;
-                    }
-                }
+                try{
+                    verbose=args.Length==1 && args[0]=="/trace";
+                    string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Y9000P-Multi","Logs");
+                    Directory.CreateDirectory(folder);
+                    string file=Path.Combine(folder,"Multi-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff")+".log");
+                    trace=new StreamWriter(new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite));
+                    trace.AutoFlush=true;
+                }catch{trace=null;}
                 using(var device=new Firmware())
                 using(var app=new FanTray(device)){
                     try{Application.Run(app);}finally{app.Restore();}

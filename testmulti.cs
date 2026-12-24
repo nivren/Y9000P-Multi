@@ -127,9 +127,38 @@ class Verify {
         try{s.Remember(0);}catch(InvalidOperationException){rejected=true;}
         Check(rejected && s.Original==0,"unknown mode");
     }
+    static void ProfileTests(){
+        for(int i=1;i<=3;i++){
+            byte[] b=ProfileCheck.Reference(i);
+            Check(ProfileCheck.Identify(b,0)==i,"stock profile "+i);
+            b[2]++;
+            Check(ProfileCheck.Identify(b,0)==0,"custom fan row");
+            b=ProfileCheck.Reference(i);b[70]++;
+            Check(ProfileCheck.Identify(b,0)==0,"custom threshold");
+        }
+        var raised=ProfileCheck.Reference(3);
+        for(int j=1;j<=18;j++)raised[j]=(byte)Math.Max((int)raised[j],27);
+        Check(ProfileCheck.Identify(raised,27)==4,"previous floor");
+        Check(ProfileCheck.Identify(raised,24)==0,"foreign floor");
+        Check(ProfileCheck.Identify(raised,0)==0,"no floor history");
+        var s=new AutoMode();
+        s.Remember(2);s.Confirm();s.Wake(10);
+        Check(!s.RequestReload(0) && !s.RequestReload(0),"never reset unknown table");
+        Check(!s.RequestReload(2) && !s.RequestReload(3),"late EC convergence");
+        Check(!s.RequestReload(2) && s.RequestReload(2),"confirmed stale balanced curve");
+        Check(!s.RequestReload(2) && !s.RequestReload(2),"only once");
+        Check(s.Original==2,"preserve return target");
+        s.Wake(50);
+        Check(!s.RequestReload(1) && !s.RequestReload(2),"unstable profile");
+        Check(!s.RequestReload(4) && s.RequestReload(4),"stale owned floor");
+        s.Confirm();
+        Check(!s.RequestReload(2) && !s.RequestReload(2),"active session");
+        s.Pause();s.Wake(60);
+        Check(!s.RequestReload(1) && !s.RequestReload(1),"paused session");
+    }
     static int Main(string[] args){
         try{
-            Tests();ModeTests();
+            Tests();ModeTests();ProfileTests();
             Console.WriteLine(n+" policy, mode and DTS checks passed.");
             if(Array.IndexOf(args,"--sensor")>=0){
                 using(var sensor=new Sensor()){
